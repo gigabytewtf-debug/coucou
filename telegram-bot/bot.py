@@ -40,7 +40,7 @@ for _stream in (sys.stdout, sys.stderr):      # Windows console: never crash on 
     except Exception:
         pass
 
-VERSION = "2026-11-18.1"
+VERSION = "2026-12-04.1"
 
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
@@ -244,9 +244,18 @@ def api(method, http_timeout=15, retries=3, **params):
     raise RuntimeError(f"{method}: tarmoq xatosi ({last})")
 
 
-ADMIN_BUTTONS = [["/hisobot", "/kechki", "/rasmlar"],
-                 ["/kunlar", "/oylik", "/xodimlar"],
-                 ["/ping", "/eslatmalar", "/damlar"]]
+# Пастки тугмалар (микрофон ёнидаги ⊞) — Sales Radar ботидаги каби: ёзув + буйруқ. Фақат админ шахсий чатида.
+MENU_BUTTONS = [
+    ("📋 Бугун келганлар", "hisobot"), ("📝 Ҳисобот ёзмаганлар", "kechki"),
+    ("📷 Бугунги расмлар", "rasmlar"), ("🗓 Кунлар (тақвим)", "kunlar"),
+    ("📊 Ойлик давомат (PDF)", "oylik"), ("👥 Ходимлар", "xodimlar"),
+    ("🏖 Дам кунлари", "damlar"), ("⏰ Эслатмалар", "eslatmalar"),
+    ("💬 Мавзулар", "mavzular"), ("🛡 Админлар", "adminlar"),
+    ("📦 Маълумотни олиш", "eksport"), ("🔄 Янгиланишни текшириш", "yangila"),
+    ("✅ Бот ишлаяптими", "ping"), ("⚙️ Бошқарув буйруқлари", "help"),
+]
+ADMIN_BUTTONS = [[t for t, _ in MENU_BUTTONS[i:i + 2]] for i in range(0, len(MENU_BUTTONS), 2)]
+TITLE2CMD = {t: c for t, c in MENU_BUTTONS}
 
 ADMIN_COMMANDS = [
     ("hisobot", "Бугун келганлар рўйхати"),
@@ -277,8 +286,17 @@ ADMIN_COMMANDS = [
 ]
 
 
+def _is_admin_chat(chat_id):
+    try:
+        return int(chat_id) in [int(a) for a in config.get("admins", [])]
+    except Exception:
+        return False
+
+
 def send(chat_id, text, thread_id=None, reply_to=None, keyboard=None, buttons=None):
     markup = None
+    if not keyboard and not buttons and thread_id is None and _is_admin_chat(chat_id):
+        buttons = ADMIN_BUTTONS          # ⊞ пастки тугмалар ҳар хабардан кейин ҳам турсин (Sales Radar каби)
     if keyboard:
         markup = {"inline_keyboard": keyboard}
     elif buttons:
@@ -586,6 +604,226 @@ def build_monthly(year, month):
     return "\n".join(lines)
 
 
+def monthly_rows(year, month):
+    """Ойлик давомат: [(ходим, келди, келмади, ҳисобот йўқ, расмлар)] ва иш кунлари рўйхати — build_monthly билан бир хил қоида."""
+    days = working_days(year, month)
+    cutoff_v = config["report_time"] + ":00"
+    cutoff_r = config["evening_time"] + ":00"
+    rows = []
+    for e in config["employees"]:
+        came = sum(1 for d in days if e in data["videos"].get(d, {}) and data["videos"][d][e]["time"] < cutoff_v)
+        wrote = sum(1 for d in days if e in data.get("reports", {}).get(d, {}) and data["reports"][d][e]["time"] < cutoff_r)
+        photos = sum(data.get("photos", {}).get(d, {}).get(e, {}).get("count", 0) for d in days)
+        rows.append((e, came, len(days) - came, len(days) - wrote, photos))
+    return rows, days
+
+
+MONTHS_LOW = ["январ", "феврал", "март", "апрел", "май", "июн", "июл", "август", "сентябр", "октябр", "ноябр", "декабр"]
+
+
+# ---- PDF дизайни (Sales Radar билан бир хил): sagban_style.py + fonts/ ботнинг ўз папкасида туради,
+# GitHub'дан bot.py билан бирга янгиланади; PDF ни Playwright (Chromium) чизади — бот ўзи ўрнатади.
+EXTRA_FILES = ["sagban_style.py"] + [f"fonts/onest-{s_}-{w}-normal.woff2" for s_ in ("cyrillic", "latin") for w in (400, 500, 600, 700)]
+
+
+def style_kit():
+    """sagban_style.py турган папка: аввал ботнинг ўзиники, бўлмаса config.style_kit, бўлмаса Sagban_hisobot\\kit."""
+    if (HERE / "sagban_style.py").exists():
+        return str(HERE)
+    return config.get("style_kit") or r"C:\Sagban_hisobot\kit"
+
+
+def sync_extras():
+    """sagban_style.py ва шрифтларни GitHub'дан (bot.py ёнидан) олиб, ўзгарган бўлса ёзади."""
+    url = config.get("update_url") or ""
+    if not url or "/" not in url:
+        return
+    base = url.rsplit("/", 1)[0]
+    for rel in EXTRA_FILES:
+        try:
+            remote = _http_get(f"{base}/{rel}")
+            dst = HERE / rel
+            if dst.exists() and dst.read_bytes() == remote:
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst.with_name(dst.name + ".new")
+            tmp.write_bytes(remote)
+            os.replace(tmp, dst)
+            print("yangilandi:", rel)
+        except Exception as e:
+            print("qo'shimcha fayl olinmadi:", rel, e)
+
+
+_CHROMIUM_TEST = ("from playwright.sync_api import sync_playwright\n"
+                  "p = sync_playwright().start(); b = p.chromium.launch(headless=True); b.close(); p.stop()\n")
+
+
+def ensure_pdf_engine():
+    """PDF чизувчи (Playwright + Chromium) ботнинг ўз Python'ида борлигини текширади, йўқ бўлса ўрнатади.
+    Бир марта, бот ишга тушганда (фонда). Хато бўлса — фақат админга битта хабар."""
+    py = sys.executable
+    def run(args, t):
+        return subprocess.run([py] + args, capture_output=True, text=True, timeout=t)
+    try:
+        if run(["-c", _CHROMIUM_TEST], 120).returncode == 0:
+            return True
+        print("PDF dasturi (Playwright) o'rnatilmoqda...")
+        if run(["-c", "import playwright"], 60).returncode != 0:
+            r = run(["-m", "pip", "install", "--disable-pip-version-check", "playwright"], 900)
+            if r.returncode != 0:
+                r = run(["-m", "pip", "install", "--user", "--disable-pip-version-check", "playwright"], 900)
+        run(["-m", "playwright", "install", "chromium"], 1800)
+        ok = run(["-c", _CHROMIUM_TEST], 120).returncode == 0
+        print("PDF dasturi:", "tayyor" if ok else "o'rnatilmadi")
+        if not ok:
+            send_admins("⚠️ PDF дастури (Playwright) ўрнатилмади — ойлик давомат матн кўринишида келади. "
+                        "Компьютерда: py -3 -m pip install playwright, кейин py -3 -m playwright install chromium")
+        return ok
+    except Exception as e:
+        print("ensure_pdf_engine xato:", e)
+        return False
+
+
+def _startup_extras():
+    try:
+        sync_extras()
+    except Exception as e:
+        print("sync_extras:", e)
+    ensure_pdf_engine()
+
+
+def build_monthly_html(year, month):
+    """Ойлик давомат — Sales Radar дизайнида HTML (C:\\Sagban_hisobot\\kit\\sagban_style.py). Йўқ бўлса None."""
+    import importlib.util
+    kit = style_kit()
+    path = os.path.join(kit, "sagban_style.py")
+    if not os.path.exists(path):
+        return None
+    spec = importlib.util.spec_from_file_location("sagban_style", path)
+    St = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(St)
+    E = St.E
+    rows, days = monthly_rows(year, month)
+    n = len(days)
+    if not n or not rows:
+        return None
+    pf = lambda v: f"{v:.0f}%"
+    f1 = lambda v: f"{v:.1f}".replace(".", ",")
+    th = lambda v: f"{v:,.0f}".replace(",", " ")
+    rows.sort(key=lambda r: (-r[1], r[3], r[0]))
+    came_tot = sum(r[1] for r in rows); absent_tot = sum(r[2] for r in rows); norep_tot = sum(r[3] for r in rows); ph_tot = sum(r[4] for r in rows)
+    avg_came = came_tot / len(rows); avg_pct = came_tot / (n * len(rows)) * 100
+    worst = max(rows, key=lambda r: r[2])
+    upto = f" (1–{now().day})" if (year, month) == (now().year, now().month) else ""
+    title = f"{MONTHS[month - 1]} {year} — келиш, ҳисобот ва расмлар"
+    body = St.header("Сагбан · савдо ходимлари · давомат", title,
+                     f"{now():%d.%m.%Y %H:%M} ҳолатига<br>иш кунлари: {n}{upto}")
+    body += ('<div class="kpis c4">'
+             + St.kpi("Ўртача келиш", f1(avg_came), f"{pf(avg_pct)} · {len(rows)} ходим · {n} иш куни", "var(--green)", "кун")
+             + St.kpi("Келмаган кунлар", str(absent_tot), (f"энг кўп: {E(worst[0])} ({worst[2]})" if worst[2] else "ҳамма келган"), "var(--red)", "кун")
+             + St.kpi("Ҳисобот йўқ", str(norep_tot), f"ўртача {f1(norep_tot / len(rows))} кун", "var(--orange)", "кун")
+             + St.kpi("Расмлар", th(ph_tot), f"ўртача {f1(ph_tot / came_tot if came_tot else 0)} та / келган кун", "var(--blue)", "та") + "</div>")
+
+    def chip_by(v, good, warn):
+        return St.chip(str(v), "good" if v <= good else ("warn" if v <= warn else "bad"))
+    tr = ""
+    for i, (e, came, absent, norep, ph) in enumerate(rows, 1):
+        p = came / n * 100
+        col = "var(--green)" if p >= 90 else ("var(--orange)" if p >= 75 else "var(--red)")
+        kind = "good" if p >= 90 else ("warn" if p >= 75 else "bad")
+        tr += (f'<tr><td>{i}</td><td class="l nm"><b>{E(e)}</b></td><td><b>{came}</b></td><td>{chip_by(absent, 2, 4)}</td>'
+               f'<td class="l" style="width:17%"><div style="height:8px;border-radius:4px;background:var(--track)"><div style="height:8px;border-radius:4px;background:{col};width:{min(p, 100):.0f}%"></div></div></td>'
+               f'<td>{St.chip(pf(p), kind)}</td><td>{chip_by(norep, 2, 6)}</td><td>{th(ph)}</td><td>{f1(ph / came if came else 0)}</td></tr>')
+    tr += (f'<tr class="tot"><td></td><td class="l">Жами / ўртача</td><td>{came_tot}</td><td>{absent_tot}</td><td></td>'
+           f'<td>{pf(avg_pct)}</td><td>{norep_tot}</td><td>{th(ph_tot)}</td><td>{f1(ph_tot / came_tot if came_tot else 0)}</td></tr>')
+    body += St.card("Савдо ходимлари бўйича",
+                    '<table class="t"><thead><tr><th>№</th><th class="l">Савдо ходими</th><th>Келди</th><th>Келмади</th><th class="l">Келиш</th>'
+                    f'<th>Келиш %</th><th>Ҳисобот йўқ</th><th>Расмлар</th><th>Расм / келган кун</th></tr></thead><tbody>{tr}</tbody></table>',
+                    f"Келиш % = келган кун ÷ {n} · яшил ≥ 90%, сариқ 75–89%, қизил < 75%. Келди — {config['report_time']} гача видео ташлаган кунлар. "
+                    f"«Ҳисобот йўқ» — {config['evening_time']} гача ҳисобот ёзилмаган кунлар.")
+    bars = St.hbars([(e, ph, St.SERIES[i % len(St.SERIES)]) for i, (e, ph) in enumerate(sorted(((r[0], r[4]) for r in rows), key=lambda x: -x[1]))], lw=150, rw=50)
+    best = max(rows, key=lambda r: (r[1], -r[3]))
+    low = [r for r in rows if r[1] / n < 0.75]
+    norep_top = sorted([r for r in rows if r[3] > 0], key=lambda r: -r[3])[:3]
+    ph_best = max(rows, key=lambda r: (r[4] / r[1]) if r[1] else 0)
+    notes = [f"Энг яхши давомат: {E(best[0])} — {best[1]} / {n} кун ({pf(best[1] / n * 100)})."]
+    if low: notes.append("75% дан паст келиш: " + ", ".join(f"{E(r[0])} ({r[1]} кун, {pf(r[1] / n * 100)})" for r in low) + ".")
+    if norep_top: notes.append("Ҳисобот энг кўп топширилмаган: " + ", ".join(f"{E(r[0])} ({r[3]} кун)" for r in norep_top) + ".")
+    if ph_best[1]: notes.append(f"Келган кунига энг кўп расм: {E(ph_best[0])} — {f1(ph_best[4] / ph_best[1])} та; жами бўйича {f1(ph_tot / came_tot if came_tot else 0)} та.")
+    body += ('<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">'
+             + St.card(f"Расмлар сони ({MONTHS_LOW[month - 1]})", bars)
+             + St.card("Хулоса", '<ul class="rec">' + "".join(f"<li>{x}</li>" for x in notes) + "</ul>") + "</div>")
+    return St.html_doc(f"Давомат {MONTHS[month - 1]} {year}", body, portrait=True)
+
+
+def _pythons():
+    """PDF чизиш учун Python'лар: аввал ботнинг ўзиники, кейин Sagban_hisobot ишлатадигани (Playwright шунда)."""
+    out = [sys.executable]
+    la = os.environ.get("LOCALAPPDATA", "")
+    for v in ("Python312", "Python313", "Python311"):
+        p = os.path.join(la, "Programs", "Python", v, "python.exe")
+        if os.path.exists(p) and p not in out:
+            out.append(p)
+    return out
+
+
+def monthly_pdf(year, month):
+    """Давомат PDF файлини яратади, йўлини қайтаради. Бўлмаса None (кейин матн юборилади)."""
+    htm = build_monthly_html(year, month)
+    if not htm:
+        return None
+    kit = style_kit()
+    out_dir = HERE / "out"
+    out_dir.mkdir(exist_ok=True)
+    pdf = out_dir / f"Davomat_{year}-{month:02d}.pdf"
+    hp = out_dir / f"Davomat_{year}-{month:02d}.html"
+    hp.write_text(htm, encoding="utf-8")
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); import sagban_style as S; "
+            "S.pdf_from_html(open(sys.argv[2], encoding='utf-8').read(), sys.argv[3], html_path=sys.argv[2], portrait=True)")
+    last = ""
+    for py in _pythons():
+        try:
+            r = subprocess.run([py, "-c", code, kit, str(hp), str(pdf)], capture_output=True, text=True, timeout=180)
+            if r.returncode == 0 and pdf.exists() and pdf.stat().st_size > 1000:
+                return str(pdf)
+            last = (r.stderr or r.stdout or "")[-300:]
+        except Exception as e:
+            last = repr(e)
+    print("davomat PDF chiqmadi:", last)
+    return None
+
+
+def month_picker():
+    """Маълумот бор ойлар — инлайн тугмалар (охирги 6 ой)."""
+    keys = sorted({k[:7] for part in ("videos", "reports", "photos") for k in data.get(part, {})})[-6:]
+    row, rows = [], []
+    for k in keys:
+        y, m = (int(x) for x in k.split("-"))
+        row.append({"text": f"📅 {MONTHS[m - 1]} {y}", "callback_data": f"oy:{k}"})
+        if len(row) == 3:
+            rows.append(row); row = []
+    if row:
+        rows.append(row)
+    return rows
+
+
+def send_monthly(chat_id, year, month, thread_id=None, pick=False):
+    """Ойлик давомат: PDF (Sales Radar дизайни); чиқмаса — аввалги матн кўриниши."""
+    path = None
+    try:
+        path = monthly_pdf(year, month)
+    except Exception as e:
+        print("davomat PDF xato:", e)
+    if path:
+        api_document(chat_id, path, caption=f"📊 Давомат — {MONTHS[month - 1]} {year}: келиш, ҳисобот ва расмлар")
+    else:
+        send(chat_id, build_monthly(year, month), thread_id=thread_id)
+    if pick:
+        kb = month_picker()
+        if len(kb) and sum(len(r) for r in kb) > 1:
+            send(chat_id, "Бошқа ойни танлаш:", thread_id=thread_id, keyboard=kb)
+
+
 def not_started():
     """Employees who cannot receive private messages yet."""
     bound = {v: k for k, v in config["bindings"].items()}
@@ -639,13 +877,16 @@ def api_document(chat_id, path, caption=None):
     fields = {"chat_id": str(chat_id)}
     if caption:
         fields["caption"] = caption
+    if _is_admin_chat(chat_id):      # ҳужжатдан кейин ҳам ⊞ пастки тугмалар турсин
+        fields["reply_markup"] = json.dumps({"keyboard": [[{"text": b} for b in row] for row in ADMIN_BUTTONS],
+                                             "resize_keyboard": True, "is_persistent": True})
     parts = []
     for k, v in fields.items():
         parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode())
     with open(path, "rb") as f:
         content = f.read()
     parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{Path(path).name}\"\r\n"
-                 f"Content-Type: application/json\r\n\r\n".encode() + content + b"\r\n")
+                 f"Content-Type: {'application/pdf' if str(path).lower().endswith('.pdf') else 'application/json'}\r\n\r\n".encode() + content + b"\r\n")
     parts.append(f"--{boundary}--\r\n".encode())
     body = b"".join(parts)
     conn = _new_connection(60)
@@ -793,6 +1034,10 @@ def check_update(force=False, reply_to=None):
         return
     me_path = Path(__file__).resolve()
     try:
+        sync_extras()
+    except Exception as e:
+        print("sync_extras:", e)
+    try:
         remote = _http_get(config["update_url"])
     except Exception as e:
         print("yangilanish tekshiruvi:", e)
@@ -887,7 +1132,11 @@ def scheduler():
                     and data.setdefault("monthly_sent", {}).get(f"{t.year}-{t.month:02d}") is None:
                 prev = t.replace(day=1) - timedelta(days=1)
                 with lock:
-                    send_admins(build_monthly(prev.year, prev.month))
+                    for admin in config["admins"]:
+                        try:
+                            send_monthly(admin, prev.year, prev.month)
+                        except Exception as e:
+                            print("oylik PDF xato:", e)
                     data["monthly_sent"][f"{t.year}-{t.month:02d}"] = now().isoformat()
                     save_json(DATA_PATH, data)
             if not is_off_day(day):
@@ -1151,7 +1400,7 @@ def handle_command(msg, cmd, arg):
     elif cmd == "oylik":
         m_ = re.fullmatch(r"(\d{4})-(\d{2})", arg.strip())
         y, mo = (int(m_.group(1)), int(m_.group(2))) if m_ else (now().year, now().month)
-        send(chat_id, build_monthly(y, mo), thread_id=thread)
+        send_monthly(chat_id, y, mo, thread_id=thread, pick=private and not m_)
     elif cmd == "eksport":
         export_to(chat_id)
     elif cmd == "admin_qosh":
@@ -1286,7 +1535,13 @@ def handle_command(msg, cmd, arg):
         send(chat_id, "\n".join(lines), thread_id=thread)
     elif cmd in ("start", "help", "yordam"):
         if private:
-            send(chat_id, "Тугмалар пастда 👇 Тўлиқ рўйхат — чап пастдаги «Меню» тугмасида.", buttons=ADMIN_BUTTONS)
+            send(chat_id, "Тугмалар пастда 👇 (микрофон ёнидаги ⊞ белгиси). Қуйидагилар ёзиб юборилади — ёнига рақам ёки исм керак:\n"
+                          "/qosh Исм — ходим қўшиш\n/ochir 5 — ходимни ўчириш\n/nom 5 Янги Исм — исмини ўзгартириш\n"
+                          "/biriktir ID 5 — аккаунтни ходимга бириктириш\n/yoz <линк> Матн — гуруҳга бот номидан ёзиш\n"
+                          "/yozdi 5 — ҳисобот ёзган деб белгилаш\n/keldi 5 08:40 — келган деб белгилаш\n/dam 2026-11-01 — дам куни\n"
+                          "/eslat 2026-11-01 10:00 Матн — эслатма\n/nega 8 — нега саналмади\n/oylik 2026-11 — ўша ойнинг давомати (PDF)\n"
+                          "/qayta — ботни қайта ишга тушириш", buttons=ADMIN_BUTTONS)
+            return
         send(chat_id, "Буйруқлар:\n/hisobot — бугунги рўйхат\n/kunlar — ойнинг кунлари, кунни танлаб ўша куннинг рўйхатини кўриш\n/kechki — бугун кунлик ҳисобот ёзмаганлар\n/rasmlar — бугун ким нечта расм ташлади\n/mavzu — шу мавзуни «Кунлик режа» қилиб белгилаш\n"
                       "/biriktir Исм — (хабарга reply қилиб) ходимни бириктириш\n/xodimlar — ходимлар рўйхати\n/qosh Исм — ходим қўшиш\n/ochir 5 — ходимни ўчириш\n/yoz <линк> Матн — гуруҳга ўша хабар тагига бот номидан ёзиш\n/yozdi 5 — ходим бугун ҳисобот ёзган деб белгилаш\n/keldi 5 08:40 — ходим келган деб белгилаш\n/dam 2026-11-01 — дам куни\n/eslat 2026-11-01 10:00 Матн — эслатма\n/oylik — ойлик ҳисобот\n/eksport — маълумотларни файл қилиб олиш\n/ping — бот ишлаяптими",
              thread_id=thread)
@@ -1320,6 +1575,11 @@ def handle_callback(cq):
                 data["ignored_users"].append(uid)
             save_json(DATA_PATH, data)
             edit(chat_id, mid, f"ID {uid} рўйхатда йўқ деб белгиланди, бошқа сўрамайман.")
+        elif payload.startswith("oy:"):
+            y, m = (int(x) for x in payload[3:].split("-"))
+            api("answerCallbackQuery", callback_query_id=cq_id, text="PDF тайёрланяпти…")
+            send_monthly(chat_id, y, m)
+            return
         elif payload.startswith("month:"):
             y, m = (int(x) for x in payload[6:].split("-"))
             edit(chat_id, mid, calendar_text(y, m), keyboard=calendar_keyboard(y, m))
@@ -1342,6 +1602,9 @@ def handle_update(upd):
     if not msg:
         return
     text = msg.get("text") or ""
+    if text in TITLE2CMD and msg.get("chat", {}).get("type") == "private":
+        handle_command(msg, TITLE2CMD[text], "")
+        return
     m = re.match(r"^/([A-Za-z_]+)(?:@\w+)?(?:\s+(.*))?$", text, re.S)
     if m:
         handle_command(msg, m.group(1).lower(), m.group(2) or "")
@@ -1378,6 +1641,7 @@ def main():
     save_json(DATA_PATH, data)
     backlog_drained.clear()
     threading.Thread(target=scheduler, daemon=True).start()
+    threading.Thread(target=_startup_extras, daemon=True).start()   # sagban_style.py, шрифтлар, PDF дастури
     offset = data.get("offset", 0)
     while True:
         try:
