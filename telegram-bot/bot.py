@@ -40,7 +40,7 @@ for _stream in (sys.stdout, sys.stderr):      # Windows console: never crash on 
     except Exception:
         pass
 
-VERSION = "2026-12-04.1"
+VERSION = "2026-12-14.1"
 
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
@@ -105,6 +105,7 @@ DEFAULT_CONFIG = {
     "auto_update": True,                     # fetch new bot.py from GitHub and restart by itself
     "update_url": "https://raw.githubusercontent.com/gigabytewtf-debug/coucou/claude/trusting-maxwell-p9z6xu/telegram-bot/bot.py",
     "update_check_minutes": 10,
+    "shop_cfg": "C:\\Sagban_hisobot\\sozlama.json",   # онлайн дўкон (Mini App) — Sales Radar веб-сервери созламаси; файл йўқ бўлса дўкон ўчиқ
     "photo_topic_name": "Дуконлар расми",   # topic where shop photos are posted (found by name)
     "photo_topic_id": None,     # set automatically when the topic is seen; may be set by hand
     "photo_report_time": "18:00",
@@ -278,6 +279,9 @@ ADMIN_COMMANDS = [
     ("eksport", "Маълумотларни файл қилиб олиш"),
     ("mavzular", "Бот кўрган мавзулар"),
     ("adminlar", "Админлар рўйхати"),
+    ("dokon", "Онлайн дўконни очиш"),
+    ("buyurtmalar", "Дўкон: охирги 10 та буюртма"),
+    ("narx", "Дўкон: нархларни 1С дан янгилаш"),
     ("ping", "Бот ишлаяптими"),
     ("yangila", "GitHub'дан янги нусхани ҳозироқ текшириш"),
     ("qayta", "Ботни қайта ишга тушириш"),
@@ -316,6 +320,80 @@ def setup_commands():
             api("setMyCommands", commands=cmds, scope=json.dumps({"type": "chat", "chat_id": admin}))
     except Exception as e:
         print("buyruqlar menyusi o'rnatilmadi:", e)
+
+
+# ----------------------------------------------------------------- онлайн дўкон (Telegram Mini App)
+# Дўкон саҳифаси ва буюртмалар Sales Radar веб-серверида (C:\Sagban_hisobot, shop.py) ишлайди.
+# Telegram'ни фақат ШУ бот тинглайди: мижозга «Do'kon» тугмасини кўрсатади, телефон контактини ва
+# админ буйруқларини (/buyurtmalar, /narx) маҳаллий сўров билан веб-серверга узатади.
+_shop = {"t": 0, "ok": False, "url": "", "port": 0, "menu": False}
+
+
+def _shop_secret():
+    import hashlib
+    return hashlib.sha256((TOKEN + ":shop-local").encode()).hexdigest()
+
+
+def shop_local(cmd, **kw):
+    """Шу компьютердаги веб-серверга сўров. Жавоб dict ёки None (сервер ўчиқ / рад этди)."""
+    if not _shop["port"]:
+        return None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", _shop["port"], timeout=40 if cmd == "narx" else 5)
+        body = json.dumps(dict(kw, cmd=cmd)).encode()
+        conn.request("POST", "/shop/local", body, {"Content-Type": "application/json", "X-Shop-Secret": _shop_secret()})
+        out = json.loads(conn.getresponse().read() or b"{}")
+        conn.close()
+        return out if isinstance(out, dict) else None
+    except Exception:
+        return None
+
+
+def shop_on():
+    """Дўкон ишлаяптими (веб-сервер жавоб беряпти ва токен мос). Натижа 5 дақиқа (ўчиқ бўлса 1 дақиқа) эслаб қолинади."""
+    if time.time() - _shop["t"] < (300 if _shop["ok"] else 60):
+        return _shop["ok"]
+    _shop["t"] = time.time()
+    ok = False
+    try:
+        cfg = json.loads(Path(config.get("shop_cfg") or "").read_text(encoding="utf-8-sig"))
+        url = (cfg.get("web_url") or "").rstrip("/")
+        _shop["port"] = int(cfg.get("web_port") or 8765)
+        if url:
+            r = shop_local("ping")
+            ok = bool(r and r.get("ok") and r.get("enabled"))
+            _shop["url"] = url + "/shop"
+    except Exception:
+        ok = False
+    _shop["ok"] = ok
+    if ok and not _shop["menu"]:
+        shop_menu()
+    return ok
+
+
+def _shop_button(text="🛒 Do'konni ochish"):
+    return [[{"text": text, "web_app": {"url": _shop["url"]}}]]
+
+
+def shop_menu():
+    """Шахсий чатларда пастдаги меню тугмаси — «Do'kon»; админларда эса одатдагидек буйруқлар менюси қолади."""
+    try:
+        api("setChatMenuButton", menu_button=json.dumps({"type": "web_app", "text": "🛒 Do'kon", "web_app": {"url": _shop["url"]}}))
+        for admin in config["admins"]:
+            api("setChatMenuButton", chat_id=admin, menu_button=json.dumps({"type": "commands"}))
+        _shop["menu"] = True
+    except Exception as e:
+        print("do'kon menyu tugmasi:", e)
+
+
+def shop_greet(chat_id):
+    """Мижозга дўкон тугмаси. Дўкон ўчиқ бўлса ҳеч нарса юбормайди."""
+    if not shop_on():
+        return False
+    send(chat_id, "Assalomu alaykum! Sagban Fergana onlayn do‘koni.\n"
+                  "Mahsulotlarni tanlang, savatga qo‘shing — Farg‘ona bo‘ylab yetkazib beramiz.",
+         keyboard=_shop_button())
+    return True
 
 
 def edit(chat_id, message_id, text, keyboard=None):
@@ -1309,13 +1387,19 @@ def handle_command(msg, cmd, arg):
     chat_id = msg["chat"]["id"]
     thread = msg.get("message_thread_id")
     if not is_admin(user):
-        if cmd == "start" and msg["chat"]["type"] == "private":
-            started = data.setdefault("started", [])
-            if str(user["id"]) not in started:
-                started.append(str(user["id"]))
-                save_json(DATA_PATH, data)
-            name = match_employee(user)
-            send(chat_id, f"Салом{', ' + name if name else ''}! Эслатмаларни энди шу ерда оласиз. (ID: {user['id']})")
+        if msg["chat"]["type"] == "private":
+            if cmd == "start":
+                started = data.setdefault("started", [])
+                if str(user["id"]) not in started:
+                    started.append(str(user["id"]))
+                    save_json(DATA_PATH, data)
+                name = match_employee(user)
+                if name or not shop_on():        # ходимга одатдаги салом; бегона мижозга — фақат дўкон
+                    send(chat_id, f"Салом{', ' + name if name else ''}! Эслатмаларни энди шу ерда оласиз. (ID: {user['id']})")
+            try:
+                shop_greet(chat_id)
+            except Exception as e:
+                print("do'kon:", e)
         return
     private = msg["chat"]["type"] == "private"
     if cmd == "ping":
@@ -1457,6 +1541,17 @@ def handle_command(msg, cmd, arg):
             config["employees"].append(name)
             save_json(CONFIG_PATH, config)
             send(chat_id, f"Қўшилди: {name} (рўйхатда {len(config['employees'])}-чи).", thread_id=thread)
+    elif cmd in ("dokon", "buyurtmalar", "narx"):
+        if not shop_on():
+            send(chat_id, "Дўкон ҳозир ишламаяпти (Sales Radar веб-сервери жавоб бермаяпти ёки дўкон созланмаган).", thread_id=thread)
+        elif cmd == "dokon":
+            if private:
+                send(chat_id, "🛒 Sagban Fergana — онлайн дўкон", keyboard=_shop_button())
+            else:
+                send(chat_id, "Дўкон тугмаси фақат бот билан шахсий чатда ишлайди.", thread_id=thread)
+        else:
+            r = shop_local("orders" if cmd == "buyurtmalar" else "narx")
+            send(chat_id, (r or {}).get("text") or "Дўкондан жавоб келмади.", thread_id=thread)
     elif cmd == "ochir":
         name = resolve_employee(arg) if arg.strip() else None
         if not name:
@@ -1602,12 +1697,24 @@ def handle_update(upd):
     if not msg:
         return
     text = msg.get("text") or ""
+    is_private = msg.get("chat", {}).get("type") == "private"
+    if is_private and msg.get("contact"):          # Mini App'даги «📱 Telegram» тугмаси — мижоз ўз рақамини юборди
+        ct, frm = msg["contact"], msg.get("from") or {}
+        if ct.get("phone_number") and ct.get("user_id") == frm.get("id") and shop_on():
+            shop_local("contact", uid=frm["id"], phone=str(ct["phone_number"]))
+        return
     if text in TITLE2CMD and msg.get("chat", {}).get("type") == "private":
         handle_command(msg, TITLE2CMD[text], "")
         return
     m = re.match(r"^/([A-Za-z_]+)(?:@\w+)?(?:\s+(.*))?$", text, re.S)
     if m:
         handle_command(msg, m.group(1).lower(), m.group(2) or "")
+        return
+    if is_private and not is_admin(msg.get("from")):   # бегона одам ёки ходим шахсий чатда ёзди — дўкон тугмаси
+        try:
+            shop_greet(msg["chat"]["id"])
+        except Exception as e:
+            print("do'kon:", e)
         return
     if msg["chat"]["id"] != config["group_id"]:
         return
