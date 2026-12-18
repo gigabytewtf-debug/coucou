@@ -305,7 +305,7 @@ def send(chat_id, text, thread_id=None, reply_to=None, keyboard=None, buttons=No
         markup = {"inline_keyboard": keyboard}
     elif buttons:
         markup = {"keyboard": [[{"text": b} for b in row] for row in buttons],
-                  "resize_keyboard": True, "is_persistent": True}
+                  "resize_keyboard": True}
     return api("sendMessage", chat_id=chat_id, text=text,
                message_thread_id=thread_id, reply_to_message_id=reply_to,
                reply_markup=json.dumps(markup) if markup else None)
@@ -957,7 +957,7 @@ def api_document(chat_id, path, caption=None):
         fields["caption"] = caption
     if _is_admin_chat(chat_id):      # ҳужжатдан кейин ҳам ⊞ пастки тугмалар турсин
         fields["reply_markup"] = json.dumps({"keyboard": [[{"text": b} for b in row] for row in ADMIN_BUTTONS],
-                                             "resize_keyboard": True, "is_persistent": True})
+                                             "resize_keyboard": True})
     parts = []
     for k, v in fields.items():
         parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n".encode())
