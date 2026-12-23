@@ -40,7 +40,7 @@ for _stream in (sys.stdout, sys.stderr):      # Windows console: never crash on 
     except Exception:
         pass
 
-VERSION = "2026-12-14.1"
+VERSION = "2026-12-23.1"
 
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
@@ -109,6 +109,7 @@ DEFAULT_CONFIG = {
     "photo_topic_name": "Дуконлар расми",   # topic where shop photos are posted (found by name)
     "photo_topic_id": None,     # set automatically when the topic is seen; may be set by hand
     "photo_report_time": "18:00",
+    "photo_report_pause_until": "2027-01-10",   # шу кунгача (шу кун ҳам) 18:00 даги расм рўйхати гуруҳга ЮБОРИЛМАЙДИ; расмлар саналаверади. Бўш "" — пауза йўқ
     "photo_header": "Бугунги дўконлар расми",
     "photos_in_evening": False, # also append the photo counts to the 22:00 "Кунлик режа" message
     "missing_header": "Ишга келмаганлар (09:00 гача видео ташламаганлар):",
@@ -1225,7 +1226,8 @@ def scheduler():
                     with lock:
                         send_evening(day, late=m >= et + 5)
                 pt = _minutes(config["photo_report_time"])
-                if m >= pt and day not in data.setdefault("photos_sent", {}) and photo_topic_id() is not None:
+                if m >= pt and day > (config.get("photo_report_pause_until") or "") \
+                        and day not in data.setdefault("photos_sent", {}) and photo_topic_id() is not None:
                     with lock:
                         send_photos(day, late=m >= pt + 5)
         except Exception as e:  # keep running whatever happens
