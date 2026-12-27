@@ -40,7 +40,7 @@ for _stream in (sys.stdout, sys.stderr):      # Windows console: never crash on 
     except Exception:
         pass
 
-VERSION = "2026-12-23.1"
+VERSION = "2026-12-27.1"
 
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
@@ -126,7 +126,9 @@ DEFAULT_CONFIG = {
         "Муаззам",
         "🖤Farangizim🖤",
     ],
-    "bindings": {}              # "user_id" -> employee name (learned or set with /biriktir)
+    "bindings": {},             # "user_id" -> employee name (learned or set with /biriktir)
+    # Ходимнинг эски (алмаштирилган/ўчирилган) Telegram аккаунтлари: бириктирувдан олинади ва қайта ўзи бириктирилмайди.
+    "retired_accounts": ["6349144103", "8115418950"]     # Зулайхо Ёз ва Гавхарой ТП нинг эски аккаунтлари (27.12.2026)
 }
 
 
@@ -158,6 +160,12 @@ def save_json(path, obj):
 config = load_json(CONFIG_PATH, DEFAULT_CONFIG)
 for k, v in DEFAULT_CONFIG.items():
     config.setdefault(k, v)
+_retired = {str(x) for x in config.get("retired_accounts") or []}
+if _retired & set(config["bindings"]):
+    for _u in _retired:
+        if _u in config["bindings"]:
+            print(f"eski akkaunt biriktiruvdan olindi: {config['bindings'].pop(_u)} (ID {_u})")
+    save_json(CONFIG_PATH, config)
 data = load_json(DATA_PATH, {"videos": {}, "reports_sent": {}, "offset": 0})
 lock = threading.Lock()
 
@@ -447,6 +455,8 @@ def match_employee(user):
     uid = str(user["id"])
     if uid in config["bindings"]:
         return config["bindings"][uid]
+    if uid in {str(x) for x in config.get("retired_accounts") or []}:
+        return None                      # эски аккаунт: исми ўхшаса ҳам қайта бириктирилмайди
     shown = display_name(user)
     nshown = norm(shown)
     if len(nshown) < 3:
@@ -639,11 +649,14 @@ def build_evening(day):
     return "\n".join(lines), missing
 
 
+def employee_user_ids(name):
+    """All Telegram accounts bound to the employee, newest binding first (an employee can change account)."""
+    return [int(uid) for uid, n in config["bindings"].items() if n == name][::-1]
+
+
 def employee_user_id(name):
-    for uid, n in config["bindings"].items():
-        if n == name:
-            return int(uid)
-    return None
+    ids = employee_user_ids(name)
+    return ids[0] if ids else None
 
 
 def is_off_day(day):
@@ -1005,15 +1018,22 @@ def send_evening(day, manual=False, late=False):
     print(f"[{now():%H:%M:%S}] kechki ro'yxat yuborildi ({day}), yozmaganlar: {len(missing)}")
     unreachable = []
     for name in missing:
-        uid = employee_user_id(name)
-        if uid is None or str(uid) not in data.get("started", []):
-            unreachable.append(name)
-            continue
-        try:
-            send(uid, config["reminder_text"])
-            print(f"[{now():%H:%M:%S}] eslatma yuborildi: {name} (ID {uid})")
-        except Exception as e:
-            print(f"eslatma yuborilmadi ({name}): {e}")
+        sent = False
+        for uid in employee_user_ids(name):          # янги аккаунтдан бошлаб; эски/ўчирилган аккаунт тўсиқ бўлмасин
+            if str(uid) not in data.get("started", []):
+                continue
+            try:
+                send(uid, config["reminder_text"])
+                print(f"[{now():%H:%M:%S}] eslatma yuborildi: {name} (ID {uid})")
+                sent = True
+                break
+            except Exception as e:
+                print(f"eslatma yuborilmadi ({name}, ID {uid}): {e}")
+                if "deactivated" in str(e) and len(employee_user_ids(name)) > 1:
+                    config["bindings"].pop(str(uid), None)      # ўчирилган Telegram аккаунт — бириктирувдан оламиз
+                    save_json(CONFIG_PATH, config)
+                    print(f"[{now():%H:%M:%S}] o'chirilgan akkaunt biriktiruvdan olindi: {name} (ID {uid})")
+        if not sent:
             unreachable.append(name)
     if unreachable:
         note = ("Шахсий эслатма юборилмади (ҳали ботга Start босмаган ёки танилмаган):\n"
