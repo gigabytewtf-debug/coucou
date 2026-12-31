@@ -40,7 +40,7 @@ for _stream in (sys.stdout, sys.stderr):      # Windows console: never crash on 
     except Exception:
         pass
 
-VERSION = "2026-12-27.1"
+VERSION = "2026-12-31.1"
 
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
@@ -659,8 +659,15 @@ def employee_user_id(name):
     return ids[0] if ids else None
 
 
+# Байрам танаффуси: шу оралиқдаги кунлар (иккала чети ҳам) дам куни ҳисобланади — гуруҳга эрталабки/кечки
+# рўйхатлар чиқмайди, шахсий эслатмалар бормайди, ойлик давоматда ҳам иш куни саналмайди.
+HOLIDAY_RANGES = [("2026-12-31", "2027-01-05")]
+
+
 def is_off_day(day):
     y, m, d = (int(x) for x in day.split("-"))
+    if any(a <= day <= b for a, b in HOLIDAY_RANGES):
+        return True
     return datetime(y, m, d).weekday() in config["skip_weekdays"] or day in config["holidays"]
 
 
